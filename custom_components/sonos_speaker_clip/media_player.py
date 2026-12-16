@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -65,6 +66,8 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
         self._player_id: str = entry.data[CONF_PLAYER_ID]
         self._household_id: str = entry.data[CONF_HOUSEHOLD_ID]
         self._last_clip_id: str | None = None
+        # send_command is send then receive on one socket; overlapping calls raise or cross replies.
+        self._send_lock = asyncio.Lock()
         self._attr_unique_id = self._player_id
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._player_id)},
@@ -124,9 +127,10 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             "volume": volume,
         }
         try:
-            header, body = await self._websocket.send_command(
-                self._header("loadAudioClip"), options
-            )
+            async with self._send_lock:
+                header, body = await self._websocket.send_command(
+                    self._header("loadAudioClip"), options
+                )
         except SonosWebsocketError as err:
             raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
 
@@ -138,9 +142,12 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
         if self._last_clip_id is None:
             return
         try:
-            await self._websocket.send_command(
-                self._header("cancelAudioClip"), {"id": self._last_clip_id}
-            )
+            async with self._send_lock:
+                if self._last_clip_id is None:
+                    return
+                await self._websocket.send_command(
+                    self._header("cancelAudioClip"), {"id": self._last_clip_id}
+                )
         except SonosWebsocketError as err:
             raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
         self._last_clip_id = None

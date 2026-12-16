@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components import media_source
@@ -36,11 +37,16 @@ CLIP_OK = [{"success": True}, {"id": "clip-1", "status": "INACTIVE"}]
 
 
 @pytest.fixture
-def websocket() -> Iterator[MagicMock]:
+def websocket_cls() -> Iterator[MagicMock]:
     with patch(WEBSOCKET) as cls:
         cls.return_value.send_command = AsyncMock(return_value=CLIP_OK)
         cls.return_value.close = AsyncMock()
-        yield cls.return_value
+        yield cls
+
+
+@pytest.fixture
+def websocket(websocket_cls: MagicMock) -> MagicMock:
+    return websocket_cls.return_value
 
 
 @pytest.fixture
@@ -82,11 +88,20 @@ async def _play(hass: HomeAssistant, media_id: str, **extra) -> None:
 
 
 async def test_entity_created(
-    hass: HomeAssistant, entry: MockConfigEntry, websocket: MagicMock
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    websocket: MagicMock,
+    websocket_cls: MagicMock,
 ) -> None:
     await _setup(hass, entry)
 
     state = hass.states.get(ENTITY_ID)
+    websocket_cls.assert_called_once_with(
+        "192.0.2.10",
+        player_id=PLAYER_ID,
+        household_id=HOUSEHOLD_ID,
+        session=ANY,
+    )
     assert state.state == "idle"
     assert state.attributes["volume_level"] == 0.4
     features = state.attributes["supported_features"]
@@ -299,3 +314,44 @@ async def test_unload_closes_websocket(
     assert await hass.config_entries.async_unload(entry.entry_id)
 
     websocket.close.assert_awaited_once()
+
+
+async def test_play_and_stop_do_not_overlap(
+    hass: HomeAssistant, entry: MockConfigEntry, websocket: MagicMock
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    current = maximum = calls = 0
+
+    async def send_command(header, options):
+        nonlocal current, maximum, calls
+        calls += 1
+        current += 1
+        maximum = max(maximum, current)
+        try:
+            if calls == 1:
+                entered.set()
+                await release.wait()
+            return CLIP_OK
+        finally:
+            current -= 1
+
+    websocket.send_command.side_effect = send_command
+
+    play = hass.async_create_task(_play(hass, "http://x/b.mp3"))
+    await entered.wait()
+    stop = hass.async_create_task(
+        hass.services.async_call(
+            "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
+        )
+    )
+    for _ in range(10):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(play, stop)
+
+    assert calls == 2
+    assert maximum == 1
