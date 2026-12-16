@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/storebatfar/sonos-speaker-clip/issues",
   "loggers": ["sonos_websocket"],
   "requirements": [],
-  "version": "2026.12.1"
+  "version": "2026.12.2"
 }
