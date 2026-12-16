@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
+from aiohttp import WSMsgType
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     ATTR_MEDIA_EXTRA,
@@ -42,10 +43,27 @@ APP_ID = "com.storebatfar.sonos_speaker_clip"
 AUDIO_CLIP = "audioClip:1"
 LOAD_CLIP = "loadAudioClip"
 CANCEL_CLIP = "cancelAudioClip"
+DRAIN_TIMEOUT = 2.0
+MAX_STALE_REPLIES = 3
 
 
 class _StaleReplyError(HomeAssistantError):
     """The reply belongs to an earlier command, so the socket was out of step."""
+
+
+def _is_reply(reply: Any) -> bool:
+    return (
+        isinstance(reply, list)
+        and len(reply) == 2
+        and all(isinstance(part, dict) for part in reply)
+    )
+
+
+def _is_stale(
+    reply: list[dict[str, Any]], command: str, header: dict[str, str]
+) -> bool:
+    echoed = reply[0].get("cmdId", header["cmdId"])
+    return reply[0].get("response") != command or str(echoed) != header["cmdId"]
 
 
 def _retrieve_exception(task: asyncio.Task[None]) -> None:
@@ -180,16 +198,36 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             self._send_lock.release()
 
     async def _async_cancel_last_clip(self) -> None:
-        if self._last_clip_id is None:
-            return
-        options = {"id": self._last_clip_id}
-        # Cancelling is idempotent, so a stale reply is worth one retry on a fresh
-        # socket: this is the disarm path, and it should still land.
-        try:
-            await self._async_command(CANCEL_CLIP, options)
-        except _StaleReplyError:
-            await self._async_command(CANCEL_CLIP, options)
-        self._last_clip_id = None
+        # Cancelling is idempotent, so one more round is worth it on the disarm path:
+        # after a stale reply it runs on a fresh socket, and when a stale reply
+        # revealed a newer clip it cancels that one too.
+        for attempt in range(2):
+            target = self._last_clip_id
+            if target is None:
+                return
+            try:
+                await self._async_command(CANCEL_CLIP, {"id": target})
+            except _StaleReplyError:
+                if attempt:
+                    raise
+                continue
+            if self._last_clip_id == target:
+                self._last_clip_id = None
+                return
+
+    def _note_stale_reply(self, reply: list[dict[str, Any]]) -> None:
+        header, body = reply
+        clip_id = body.get("id")
+        # Clips interrupt each other, so a late load reply names the clip now playing.
+        if header.get("response") == LOAD_CLIP and header.get("success") and clip_id:
+            self._last_clip_id = clip_id
+
+    async def _async_receive_next(self) -> Any:
+        async with asyncio.timeout(DRAIN_TIMEOUT):
+            msg = await self._websocket.ws.receive()
+        if msg.type is not WSMsgType.TEXT:
+            raise ValueError(f"non-text message {msg.type!r}")
+        return msg.json()
 
     async def _async_close(self) -> None:
         # aiohttp marks the socket closed before it waits for the peer, so cutting
@@ -204,6 +242,16 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
         header = self._header(command)
         try:
             reply = await self._websocket.send_command(header, options)
+            for _ in range(MAX_STALE_REPLIES):
+                if not _is_reply(reply) or not _is_stale(reply, command, header):
+                    break
+                self._note_stale_reply(reply)
+                reply = await self._async_receive_next()
+        except TimeoutError as err:
+            await self._async_close()
+            raise _StaleReplyError(
+                f"No reply from the speaker to {command} after a stale one"
+            ) from err
         except SonosWebsocketError as err:
             await self._async_close()
             raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
@@ -212,17 +260,10 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             raise HomeAssistantError(
                 f"Unreadable reply from the speaker: {err}"
             ) from err
-        if (
-            not isinstance(reply, list)
-            or len(reply) != 2
-            or not all(isinstance(part, dict) for part in reply)
-        ):
+        if not _is_reply(reply):
             await self._async_close()
             raise HomeAssistantError(f"Unexpected reply from the speaker to {command}")
-        if (
-            reply[0].get("response") != command
-            or reply[0].get("cmdId", header["cmdId"]) != header["cmdId"]
-        ):
+        if _is_stale(reply, command, header):
             await self._async_close()
             raise _StaleReplyError(f"Out-of-step reply from the speaker to {command}")
         return reply[0], reply[1]

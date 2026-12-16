@@ -390,6 +390,7 @@ class FakeSpeaker:
         self.gate: asyncio.Event | None = None
         self.waiting = asyncio.Event()
         self.hang_on_close = False
+        self.before_reply: list[list[dict]] = []
         self._clips = 0
 
     def reply_to(self, payload: list[dict]) -> Any:
@@ -419,6 +420,9 @@ class FakeSocket:
 
     async def send_json(self, payload: list[dict]) -> None:
         self._speaker.sent.append(payload)
+        while self._speaker.before_reply:
+            early = self._speaker.before_reply.pop(0)
+            self._inbox.put_nowait(WSMessage(WSMsgType.TEXT, json.dumps(early), None))
         reply = self._speaker.reply_to(payload)
         data = reply if isinstance(reply, str) else json.dumps(reply)
         self._inbox.put_nowait(WSMessage(WSMsgType.TEXT, data, None))
@@ -445,7 +449,10 @@ def speaker() -> Iterator[FakeSpeaker]:
         fake.sockets.append(socket)
         self.ws = socket
 
-    with patch.object(SonosWebsocket, "connect", connect):
+    with (
+        patch.object(SonosWebsocket, "connect", connect),
+        patch("custom_components.sonos_speaker_clip.media_player.DRAIN_TIMEOUT", 0.05),
+    ):
         yield fake
 
 
@@ -615,7 +622,7 @@ async def test_stop_retries_once_after_stale_reply(
 
     assert _sent(speaker)[1:] == [
         ("cancelAudioClip", {"id": "clip-1"}),
-        ("cancelAudioClip", {"id": "clip-1"}),
+        ("cancelAudioClip", {"id": "clip-0"}),
     ]
     assert speaker.sockets[0].closed
     assert len(speaker.sockets) == 2
@@ -671,3 +678,48 @@ async def test_unload_close_wait_is_bounded(
             assert await hass.config_entries.async_unload(entry.entry_id)
 
     assert speaker.sockets[0].closed
+
+
+async def test_play_reads_past_a_stale_reply(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.before_reply = [_stale("loadAudioClip", id="late-clip")]
+
+    await _play(hass, "http://x/a.mp3")
+    await _stop(hass)
+
+    assert len(speaker.sockets) == 1
+    assert not speaker.sockets[0].closed
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-1"})
+
+
+async def test_stop_also_cancels_a_clip_found_in_a_stale_reply(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+    speaker.before_reply = [_stale("loadAudioClip", id="late-clip")]
+
+    await _stop(hass)
+
+    assert _sent(speaker)[1:] == [
+        ("cancelAudioClip", {"id": "clip-1"}),
+        ("cancelAudioClip", {"id": "late-clip"}),
+    ]
+    await _stop(hass)
+    assert len(speaker.sent) == 3
+
+
+async def test_numeric_cmd_id_echo_is_accepted(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.replies = [
+        [{"response": "loadAudioClip", "success": True, "cmdId": 1}, {"id": "clip-9"}]
+    ]
+
+    await _play(hass, "http://x/a.mp3")
+    await _stop(hass)
+
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-9"})
