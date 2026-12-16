@@ -424,6 +424,9 @@ class FakeSocket:
             early = self._speaker.before_reply.pop(0)
             self._inbox.put_nowait(WSMessage(WSMsgType.TEXT, json.dumps(early), None))
         reply = self._speaker.reply_to(payload)
+        if isinstance(reply, WSMessage):
+            self._inbox.put_nowait(reply)
+            return
         data = reply if isinstance(reply, str) else json.dumps(reply)
         self._inbox.put_nowait(WSMessage(WSMsgType.TEXT, data, None))
 
@@ -616,13 +619,13 @@ async def test_stop_retries_once_after_stale_reply(
 ) -> None:
     await _setup(hass, entry)
     await _play(hass, "http://x/a.mp3")
-    speaker.replies = [_stale("loadAudioClip", id="clip-0")]
+    speaker.replies = [_stale("loadAudioClip", id="clip-2")]
 
     await _stop(hass)
 
     assert _sent(speaker)[1:] == [
         ("cancelAudioClip", {"id": "clip-1"}),
-        ("cancelAudioClip", {"id": "clip-0"}),
+        ("cancelAudioClip", {"id": "clip-2"}),
     ]
     assert speaker.sockets[0].closed
     assert len(speaker.sockets) == 2
@@ -723,3 +726,36 @@ async def test_numeric_cmd_id_echo_is_accepted(
     await _stop(hass)
 
     assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-9"})
+
+
+async def test_stop_retries_when_socket_closes_after_a_stale_reply(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+    speaker.before_reply = [_stale("loadAudioClip", id="clip-2")]
+    speaker.replies = [WSMessage(WSMsgType.CLOSED, None, None)]
+
+    await _stop(hass)
+
+    assert speaker.sockets[0].closed
+    assert len(speaker.sockets) == 2
+    assert _sent(speaker)[1:] == [
+        ("cancelAudioClip", {"id": "clip-1"}),
+        ("cancelAudioClip", {"id": "clip-2"}),
+    ]
+
+
+async def test_clip_in_the_last_stale_reply_is_recorded(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.before_reply = [
+        _stale("loadAudioClip", id=f"late-{n}") for n in range(1, 5)
+    ]
+
+    with pytest.raises(HomeAssistantError):
+        await _play(hass, "http://x/a.mp3")
+    await _stop(hass)
+
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "late-4"})

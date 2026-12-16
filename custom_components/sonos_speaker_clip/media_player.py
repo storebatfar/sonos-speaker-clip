@@ -47,6 +47,10 @@ DRAIN_TIMEOUT = 2.0
 MAX_STALE_REPLIES = 3
 
 
+class _DrainEndedError(Exception):
+    """The socket stopped delivering text while reading past a stale reply."""
+
+
 class _StaleReplyError(HomeAssistantError):
     """The reply belongs to an earlier command, so the socket was out of step."""
 
@@ -214,6 +218,9 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             if self._last_clip_id == target:
                 self._last_clip_id = None
                 return
+        raise HomeAssistantError(
+            f"Clip {self._last_clip_id} appeared while stopping and is still playing"
+        )
 
     def _note_stale_reply(self, reply: list[dict[str, Any]]) -> None:
         header, body = reply
@@ -226,7 +233,7 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
         async with asyncio.timeout(DRAIN_TIMEOUT):
             msg = await self._websocket.ws.receive()
         if msg.type is not WSMsgType.TEXT:
-            raise ValueError(f"non-text message {msg.type!r}")
+            raise _DrainEndedError(msg.type)
         return msg.json()
 
     async def _async_close(self) -> None:
@@ -247,7 +254,7 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
                     break
                 self._note_stale_reply(reply)
                 reply = await self._async_receive_next()
-        except TimeoutError as err:
+        except (TimeoutError, _DrainEndedError) as err:
             await self._async_close()
             raise _StaleReplyError(
                 f"No reply from the speaker to {command} after a stale one"
@@ -264,6 +271,7 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             await self._async_close()
             raise HomeAssistantError(f"Unexpected reply from the speaker to {command}")
         if _is_stale(reply, command, header):
+            self._note_stale_reply(reply)
             await self._async_close()
             raise _StaleReplyError(f"Out-of-step reply from the speaker to {command}")
         return reply[0], reply[1]
