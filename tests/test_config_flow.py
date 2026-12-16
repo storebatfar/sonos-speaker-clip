@@ -133,3 +133,21 @@ async def test_duplicate_aborts(hass: HomeAssistant, fetch, websocket) -> None:
     assert result["reason"] == "already_configured"
     assert entry.data["host"] == HOST
     websocket.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("fetch_error", "household_error"),
+    [
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), None),
+        (None, ValueError("not enough values to unpack")),
+    ],
+)
+async def test_unreadable_speaker_reply_is_cannot_connect(
+    hass: HomeAssistant, websocket, fetch_error, household_error
+) -> None:
+    websocket.return_value.get_household_id.side_effect = household_error
+    with patch(FETCH, AsyncMock(return_value=INFO, side_effect=fetch_error)):
+        result = await _submit(hass, {"host": HOST})
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}

@@ -47,7 +47,13 @@ class SonosSpeakerClipConfigFlow(ConfigFlow, domain=DOMAIN):
                 household_id = await self._async_get_household_id(host)
             except NotSonosError:
                 errors["base"] = "not_sonos"
-            except (CannotConnectError, SonosWebsocketError):
+            except (
+                CannotConnectError,
+                SonosWebsocketError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ):
                 errors["base"] = "cannot_connect"
             else:
                 model = info.model.removeprefix("Sonos ")
