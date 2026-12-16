@@ -122,9 +122,14 @@ async def test_not_sonos(hass: HomeAssistant, websocket) -> None:
 
 
 async def test_duplicate_aborts(hass: HomeAssistant, fetch, websocket) -> None:
-    MockConfigEntry(domain=DOMAIN, unique_id=PLAYER_ID).add_to_hass(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=PLAYER_ID, data={"host": "192.0.2.99"}
+    )
+    entry.add_to_hass(hass)
 
     result = await _submit(hass, {"host": HOST})
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+    assert entry.data["host"] == HOST
+    websocket.assert_not_called()

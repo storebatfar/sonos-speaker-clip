@@ -43,7 +43,7 @@ class SonosSpeakerClipConfigFlow(ConfigFlow, domain=DOMAIN):
                     async_get_clientsession(self.hass), host
                 )
                 await self.async_set_unique_id(info.player_id)
-                self._abort_if_unique_id_configured()
+                self._abort_if_unique_id_configured(updates={CONF_HOST: host})
                 household_id = await self._async_get_household_id(host)
             except NotSonosError:
                 errors["base"] = "not_sonos"

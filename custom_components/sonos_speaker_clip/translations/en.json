@@ -9,7 +9,7 @@
           "name": "Name"
         },
         "data_description": {
-          "host": "The speaker's IP address, for example 192.168.1.50. Reserve it in your router so it does not change.",
+          "host": "The speaker's IP address, for example 192.0.2.10. Reserve it in your router so it does not change.",
           "name": "Optional. Names the media player. Defaults to the speaker's room and model."
         }
       }
