@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import json
 from collections.abc import Iterator
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import WSMessage, WSMsgType
 from homeassistant.components import media_source
 from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import ConfigEntryState
@@ -19,6 +23,7 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     mock_restore_cache,
 )
+from sonos_websocket import SonosWebsocket
 from sonos_websocket.exception import SonosWebsocketError
 
 from custom_components.sonos_speaker_clip.const import (
@@ -33,13 +38,22 @@ PLAYER_ID = "RINCON_TEST0000000001400"
 HOUSEHOLD_ID = "HHID_TEST"
 ENTITY_ID = "media_player.test_room_play_1"
 WEBSOCKET = "custom_components.sonos_speaker_clip.SonosWebsocket"
-CLIP_OK = [{"success": True}, {"id": "clip-1", "status": "INACTIVE"}]
+
+
+def _reply(command: str, success: bool = True, **body: Any) -> list[dict]:
+    return [{"response": command, "success": success}, body]
+
+
+async def _echo(header: dict, options: dict) -> list[dict]:
+    if header["command"] == "loadAudioClip":
+        return _reply("loadAudioClip", id="clip-1", status="INACTIVE")
+    return _reply(header["command"])
 
 
 @pytest.fixture
 def websocket_cls() -> Iterator[MagicMock]:
     with patch(WEBSOCKET) as cls:
-        cls.return_value.send_command = AsyncMock(return_value=CLIP_OK)
+        cls.return_value.send_command = AsyncMock(side_effect=_echo)
         cls.return_value.close = AsyncMock()
         yield cls
 
@@ -101,6 +115,7 @@ async def test_entity_created(
         player_id=PLAYER_ID,
         household_id=HOUSEHOLD_ID,
         session=ANY,
+        timeout=3,
     )
     assert state.state == "idle"
     assert state.attributes["volume_level"] == 0.4
@@ -204,10 +219,10 @@ async def test_play_raises_on_rejected_clip(
     hass: HomeAssistant, entry: MockConfigEntry, websocket: MagicMock
 ) -> None:
     await _setup(hass, entry)
-    websocket.send_command.return_value = [
-        {"success": False},
-        {"errorCode": "ERROR_INVALID_PARAMETER"},
-    ]
+    websocket.send_command.side_effect = None
+    websocket.send_command.return_value = _reply(
+        "loadAudioClip", False, errorCode="ERROR_INVALID_PARAMETER"
+    )
 
     with pytest.raises(HomeAssistantError, match="ERROR_INVALID_PARAMETER"):
         await _play(hass, "http://x/a.mp3")
@@ -252,10 +267,10 @@ async def test_stop_tolerates_finished_clip(
 ) -> None:
     await _setup(hass, entry)
     await _play(hass, "http://x/a.mp3")
-    websocket.send_command.return_value = [
-        {"success": False},
-        {"errorCode": "ERROR_INVALID_OBJECT_ID"},
-    ]
+    websocket.send_command.side_effect = None
+    websocket.send_command.return_value = _reply(
+        "cancelAudioClip", False, errorCode="ERROR_INVALID_OBJECT_ID"
+    )
 
     await hass.services.async_call(
         "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
@@ -279,6 +294,12 @@ async def test_stop_raises_when_speaker_unreachable(
         await hass.services.async_call(
             "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
         )
+
+    websocket.send_command.side_effect = _echo
+    await hass.services.async_call(
+        "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
+    )
+    assert websocket.send_command.await_args.args[1] == {"id": "clip-1"}
 
 
 async def test_volume_set_persists(
@@ -335,7 +356,7 @@ async def test_play_and_stop_do_not_overlap(
             if calls == 1:
                 entered.set()
                 await release.wait()
-            return CLIP_OK
+            return await _echo(header, options)
         finally:
             current -= 1
 
@@ -355,3 +376,190 @@ async def test_play_and_stop_do_not_overlap(
 
     assert calls == 2
     assert maximum == 1
+
+
+class FakeSpeaker:
+    """Stands in for the speaker behind a real SonosWebsocket."""
+
+    def __init__(self) -> None:
+        self.sent: list[list[dict]] = []
+        self.sockets: list[FakeSocket] = []
+        self.replies: list[Any] = []
+        self.gate: asyncio.Event | None = None
+        self.waiting = asyncio.Event()
+        self._clips = 0
+
+    def reply_to(self, payload: list[dict]) -> Any:
+        if self.replies:
+            return self.replies.pop(0)
+        command = payload[0]["command"]
+        header = {
+            "namespace": "audioClip:1",
+            "householdId": HOUSEHOLD_ID,
+            "playerId": PLAYER_ID,
+            "response": command,
+            "success": True,
+            "type": "audioClip",
+        }
+        if command == "loadAudioClip":
+            self._clips += 1
+            return [header, {"id": f"clip-{self._clips}", "status": "INACTIVE"}]
+        return [header, {}]
+
+
+class FakeSocket:
+    def __init__(self, speaker: FakeSpeaker) -> None:
+        self._speaker = speaker
+        self._inbox: asyncio.Queue[WSMessage] = asyncio.Queue()
+        self.closed = False
+
+    async def send_json(self, payload: list[dict]) -> None:
+        self._speaker.sent.append(payload)
+        reply = self._speaker.reply_to(payload)
+        data = reply if isinstance(reply, str) else json.dumps(reply)
+        self._inbox.put_nowait(WSMessage(WSMsgType.TEXT, data, None))
+
+    async def receive(self) -> WSMessage:
+        if (gate := self._speaker.gate) is not None:
+            self._speaker.gate = None
+            self._speaker.waiting.set()
+            await gate.wait()
+        return await self._inbox.get()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def speaker() -> Iterator[FakeSpeaker]:
+    fake = FakeSpeaker()
+
+    async def connect(self: SonosWebsocket) -> None:
+        socket = FakeSocket(fake)
+        fake.sockets.append(socket)
+        self.ws = socket
+
+    with patch.object(SonosWebsocket, "connect", connect):
+        yield fake
+
+
+def _sent(speaker: FakeSpeaker) -> list[tuple[str, dict]]:
+    return [(header["command"], options) for header, options in speaker.sent]
+
+
+async def _stop(hass: HomeAssistant) -> None:
+    await hass.services.async_call(
+        "media_player", "media_stop", {"entity_id": ENTITY_ID}, blocking=True
+    )
+
+
+async def test_cancelled_play_keeps_socket_in_sync(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.gate = release = asyncio.Event()
+
+    play = asyncio.ensure_future(_play(hass, "http://x/a.mp3"))
+    await speaker.waiting.wait()
+    play.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await play
+    release.set()
+
+    await _stop(hass)
+    await _play(hass, "http://x/b.mp3")
+    await _stop(hass)
+
+    assert [command for command, _ in _sent(speaker)] == [
+        "loadAudioClip",
+        "cancelAudioClip",
+        "loadAudioClip",
+        "cancelAudioClip",
+    ]
+    assert _sent(speaker)[1][1] == {"id": "clip-1"}
+    assert _sent(speaker)[3][1] == {"id": "clip-2"}
+    assert len(speaker.sockets) == 1
+
+
+async def test_cancelled_play_failure_is_retrieved(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    speaker: FakeSpeaker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _setup(hass, entry)
+    speaker.gate = release = asyncio.Event()
+    speaker.replies = ["not json"]
+
+    play = asyncio.ensure_future(_play(hass, "http://x/a.mp3"))
+    await speaker.waiting.wait()
+    play.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await play
+    release.set()
+    await hass.async_block_till_done()
+    del play
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert "never retrieved" not in caplog.text
+    assert speaker.sockets[0].closed
+
+
+async def test_mismatched_reply_closes_socket(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.replies = [
+        [{"response": "cancelAudioClip", "success": True}, {"id": "stale"}]
+    ]
+
+    with pytest.raises(HomeAssistantError):
+        await _play(hass, "http://x/a.mp3")
+    assert speaker.sockets[0].closed
+
+    await _play(hass, "http://x/b.mp3")
+    await _stop(hass)
+
+    assert len(speaker.sockets) == 2
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-1"})
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [{"success": True}],
+        [{"response": "loadAudioClip", "success": True}, "clip-1"],
+        {"response": "loadAudioClip"},
+        "not json",
+    ],
+)
+async def test_malformed_reply_raises_ha_error(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker, reply
+) -> None:
+    await _setup(hass, entry)
+    speaker.replies = [reply]
+
+    with pytest.raises(HomeAssistantError):
+        await _play(hass, "http://x/a.mp3")
+    assert speaker.sockets[0].closed
+
+
+async def test_stop_waits_for_inflight_play(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.gate = release = asyncio.Event()
+
+    play = hass.async_create_task(_play(hass, "http://x/a.mp3"))
+    await speaker.waiting.wait()
+    stop = hass.async_create_task(_stop(hass))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(play, stop)
+
+    assert _sent(speaker) == [
+        ("loadAudioClip", ANY),
+        ("cancelAudioClip", {"id": "clip-1"}),
+    ]

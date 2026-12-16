@@ -37,6 +37,13 @@ from .const import (
 
 APP_ID = "com.storebatfar.sonos_speaker_clip"
 AUDIO_CLIP = "audioClip:1"
+LOAD_CLIP = "loadAudioClip"
+CANCEL_CLIP = "cancelAudioClip"
+
+
+def _retrieve_exception(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 async def async_setup_entry(
@@ -126,31 +133,67 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             "priority": "HIGH",
             "volume": volume,
         }
-        try:
-            async with self._send_lock:
-                header, body = await self._websocket.send_command(
-                    self._header("loadAudioClip"), options
-                )
-        except SonosWebsocketError as err:
-            raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
-
-        if not header.get("success"):
-            raise HomeAssistantError(f"Clip rejected: {body.get('errorCode')}")
-        self._last_clip_id = body.get("id")
+        await self._async_send(LOAD_CLIP, options)
 
     async def async_media_stop(self) -> None:
-        if self._last_clip_id is None:
-            return
+        await self._async_send(CANCEL_CLIP)
+
+    async def _async_send(
+        self, command: str, options: dict[str, Any] | None = None
+    ) -> None:
+        await self._send_lock.acquire()
         try:
-            async with self._send_lock:
+            exchange = self.hass.async_create_task(
+                self._async_exchange(command, options)
+            )
+        except BaseException:
+            self._send_lock.release()
+            raise
+        exchange.add_done_callback(_retrieve_exception)
+        # A cancelled caller must not abandon a sent command, or its reply stays
+        # buffered on the socket and the next command reads it.
+        await asyncio.shield(exchange)
+
+    async def _async_exchange(
+        self, command: str, options: dict[str, Any] | None
+    ) -> None:
+        try:
+            if command == CANCEL_CLIP:
                 if self._last_clip_id is None:
                     return
-                await self._websocket.send_command(
-                    self._header("cancelAudioClip"), {"id": self._last_clip_id}
-                )
+                options = {"id": self._last_clip_id}
+            header, body = await self._async_command(command, options)
+            if command == LOAD_CLIP:
+                if not header.get("success"):
+                    raise HomeAssistantError(f"Clip rejected: {body.get('errorCode')}")
+                self._last_clip_id = body.get("id")
+            else:
+                self._last_clip_id = None
+        finally:
+            self._send_lock.release()
+
+    async def _async_command(
+        self, command: str, options: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            reply = await self._websocket.send_command(self._header(command), options)
         except SonosWebsocketError as err:
+            await self._websocket.close()
             raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
-        self._last_clip_id = None
+        except (ValueError, TypeError, AttributeError, KeyError) as err:
+            await self._websocket.close()
+            raise HomeAssistantError(
+                f"Unreadable reply from the speaker: {err}"
+            ) from err
+        if (
+            not isinstance(reply, list)
+            or len(reply) != 2
+            or not all(isinstance(part, dict) for part in reply)
+            or reply[0].get("response") != command
+        ):
+            await self._websocket.close()
+            raise HomeAssistantError(f"Unexpected reply from the speaker to {command}")
+        return reply[0], reply[1]
 
     async def async_set_volume_level(self, volume: float) -> None:
         self._attr_volume_level = volume

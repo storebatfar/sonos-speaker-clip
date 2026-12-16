@@ -24,6 +24,7 @@ async def async_setup_entry(
         player_id=entry.data[CONF_PLAYER_ID],
         household_id=entry.data[CONF_HOUSEHOLD_ID],
         session=async_get_clientsession(hass, verify_ssl=False),
+        timeout=3,
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
