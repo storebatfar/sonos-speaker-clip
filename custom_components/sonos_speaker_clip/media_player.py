@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -28,6 +30,7 @@ from sonos_websocket.exception import SonosWebsocketError
 from . import SonosSpeakerClipConfigEntry
 from .const import (
     CLIP_FORMATS,
+    CLOSE_TIMEOUT,
     CONF_HOUSEHOLD_ID,
     CONF_MODEL,
     CONF_PLAYER_ID,
@@ -39,6 +42,10 @@ APP_ID = "com.storebatfar.sonos_speaker_clip"
 AUDIO_CLIP = "audioClip:1"
 LOAD_CLIP = "loadAudioClip"
 CANCEL_CLIP = "cancelAudioClip"
+
+
+class _StaleReplyError(HomeAssistantError):
+    """The reply belongs to an earlier command, so the socket was out of step."""
 
 
 def _retrieve_exception(task: asyncio.Task[None]) -> None:
@@ -73,6 +80,7 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
         self._player_id: str = entry.data[CONF_PLAYER_ID]
         self._household_id: str = entry.data[CONF_HOUSEHOLD_ID]
         self._last_clip_id: str | None = None
+        self._cmd_ids = itertools.count(1)
         # send_command is send then receive on one socket; overlapping calls raise or cross replies.
         self._send_lock = asyncio.Lock()
         self._attr_unique_id = self._player_id
@@ -97,6 +105,7 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             "command": command,
             "playerId": self._player_id,
             "householdId": self._household_id,
+            "cmdId": str(next(self._cmd_ids)),
         }
 
     def _clip_volume(self, kwargs: dict[str, Any]) -> int:
@@ -143,8 +152,10 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
     ) -> None:
         await self._send_lock.acquire()
         try:
+            # Eager start runs the exchange into its try/finally at once, so the lock
+            # it releases can never be stranded by a cancel before it starts.
             exchange = self.hass.async_create_task(
-                self._async_exchange(command, options)
+                self._async_exchange(command, options), eager_start=True
             )
         except BaseException:
             self._send_lock.release()
@@ -159,29 +170,45 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
     ) -> None:
         try:
             if command == CANCEL_CLIP:
-                if self._last_clip_id is None:
-                    return
-                options = {"id": self._last_clip_id}
+                await self._async_cancel_last_clip()
+                return
             header, body = await self._async_command(command, options)
-            if command == LOAD_CLIP:
-                if not header.get("success"):
-                    raise HomeAssistantError(f"Clip rejected: {body.get('errorCode')}")
-                self._last_clip_id = body.get("id")
-            else:
-                self._last_clip_id = None
+            if not header.get("success"):
+                raise HomeAssistantError(f"Clip rejected: {body.get('errorCode')}")
+            self._last_clip_id = body.get("id")
         finally:
             self._send_lock.release()
+
+    async def _async_cancel_last_clip(self) -> None:
+        if self._last_clip_id is None:
+            return
+        options = {"id": self._last_clip_id}
+        # Cancelling is idempotent, so a stale reply is worth one retry on a fresh
+        # socket: this is the disarm path, and it should still land.
+        try:
+            await self._async_command(CANCEL_CLIP, options)
+        except _StaleReplyError:
+            await self._async_command(CANCEL_CLIP, options)
+        self._last_clip_id = None
+
+    async def _async_close(self) -> None:
+        # aiohttp marks the socket closed before it waits for the peer, so cutting
+        # the wait short still makes the next send reconnect.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await self._websocket.close()
 
     async def _async_command(
         self, command: str, options: dict[str, Any] | None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        header = self._header(command)
         try:
-            reply = await self._websocket.send_command(self._header(command), options)
+            reply = await self._websocket.send_command(header, options)
         except SonosWebsocketError as err:
-            await self._websocket.close()
+            await self._async_close()
             raise HomeAssistantError(f"Cannot reach the speaker: {err}") from err
         except (ValueError, TypeError, AttributeError, KeyError) as err:
-            await self._websocket.close()
+            await self._async_close()
             raise HomeAssistantError(
                 f"Unreadable reply from the speaker: {err}"
             ) from err
@@ -189,10 +216,15 @@ class SonosSpeakerClipPlayer(MediaPlayerEntity, RestoreEntity):
             not isinstance(reply, list)
             or len(reply) != 2
             or not all(isinstance(part, dict) for part in reply)
-            or reply[0].get("response") != command
         ):
-            await self._websocket.close()
+            await self._async_close()
             raise HomeAssistantError(f"Unexpected reply from the speaker to {command}")
+        if (
+            reply[0].get("response") != command
+            or reply[0].get("cmdId", header["cmdId"]) != header["cmdId"]
+        ):
+            await self._async_close()
+            raise _StaleReplyError(f"Out-of-step reply from the speaker to {command}")
         return reply[0], reply[1]
 
     async def async_set_volume_level(self, volume: float) -> None:

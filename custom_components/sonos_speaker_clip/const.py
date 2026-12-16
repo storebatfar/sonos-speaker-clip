@@ -10,4 +10,5 @@ CONF_ROOM = "room"
 CONF_MODEL = "model"
 
 DEFAULT_VOLUME = 0.4
+CLOSE_TIMEOUT = 1.0
 CLIP_FORMATS = frozenset({".mp3", ".wav"})

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from sonos_websocket import SonosWebsocket
 
-from .const import CONF_HOUSEHOLD_ID, CONF_PLAYER_ID
+from .const import CLOSE_TIMEOUT, CONF_HOUSEHOLD_ID, CONF_PLAYER_ID
 
 PLATFORMS = [Platform.MEDIA_PLAYER]
 
@@ -34,5 +37,7 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: SonosSpeakerClipConfigEntry
 ) -> bool:
     if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        await entry.runtime_data.close()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await entry.runtime_data.close()
     return unloaded

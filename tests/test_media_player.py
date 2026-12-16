@@ -150,6 +150,7 @@ async def test_play_sends_clip_to_player_id(
             "command": "loadAudioClip",
             "playerId": PLAYER_ID,
             "householdId": HOUSEHOLD_ID,
+            "cmdId": "1",
         },
         {
             "name": "Home Assistant",
@@ -245,6 +246,7 @@ async def test_stop_cancels_last_clip(
             "command": "cancelAudioClip",
             "playerId": PLAYER_ID,
             "householdId": HOUSEHOLD_ID,
+            "cmdId": "2",
         },
         {"id": "clip-1"},
     )
@@ -387,6 +389,7 @@ class FakeSpeaker:
         self.replies: list[Any] = []
         self.gate: asyncio.Event | None = None
         self.waiting = asyncio.Event()
+        self.hang_on_close = False
         self._clips = 0
 
     def reply_to(self, payload: list[dict]) -> Any:
@@ -400,6 +403,7 @@ class FakeSpeaker:
             "response": command,
             "success": True,
             "type": "audioClip",
+            "cmdId": payload[0].get("cmdId"),
         }
         if command == "loadAudioClip":
             self._clips += 1
@@ -428,6 +432,8 @@ class FakeSocket:
 
     async def close(self) -> None:
         self.closed = True
+        if self._speaker.hang_on_close:
+            await asyncio.Event().wait()
 
 
 @pytest.fixture
@@ -563,3 +569,105 @@ async def test_stop_waits_for_inflight_play(
         ("loadAudioClip", ANY),
         ("cancelAudioClip", {"id": "clip-1"}),
     ]
+
+
+def _stale(command: str, **body: Any) -> list[dict]:
+    return [{"response": command, "success": True, "cmdId": "999"}, body]
+
+
+async def test_command_ids_increase(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+
+    await _play(hass, "http://x/a.mp3")
+    await _stop(hass)
+    await _play(hass, "http://x/b.mp3")
+
+    assert [header["cmdId"] for header, _ in speaker.sent] == ["1", "2", "3"]
+
+
+async def test_stale_reply_to_play_closes_socket(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.replies = [_stale("loadAudioClip", id="old-clip")]
+
+    with pytest.raises(HomeAssistantError):
+        await _play(hass, "http://x/a.mp3")
+    assert speaker.sockets[0].closed
+
+    await _play(hass, "http://x/b.mp3")
+    await _stop(hass)
+
+    assert len(speaker.sockets) == 2
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-1"})
+
+
+async def test_stop_retries_once_after_stale_reply(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+    speaker.replies = [_stale("loadAudioClip", id="clip-0")]
+
+    await _stop(hass)
+
+    assert _sent(speaker)[1:] == [
+        ("cancelAudioClip", {"id": "clip-1"}),
+        ("cancelAudioClip", {"id": "clip-1"}),
+    ]
+    assert speaker.sockets[0].closed
+    assert len(speaker.sockets) == 2
+    await _stop(hass)
+    assert len(speaker.sent) == 3
+
+
+async def test_stop_gives_up_after_two_stale_replies(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+    speaker.replies = [_stale("cancelAudioClip"), _stale("cancelAudioClip")]
+
+    with pytest.raises(HomeAssistantError):
+        await _stop(hass)
+
+    await _stop(hass)
+    assert _sent(speaker)[-1] == ("cancelAudioClip", {"id": "clip-1"})
+    assert len(speaker.sent) == 4
+
+
+async def test_close_wait_is_bounded(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    speaker.hang_on_close = True
+    speaker.replies = [_stale("loadAudioClip")]
+
+    try:
+        with patch(
+            "custom_components.sonos_speaker_clip.media_player.CLOSE_TIMEOUT", 0.05
+        ):
+            async with asyncio.timeout(2):
+                with pytest.raises(HomeAssistantError):
+                    await _play(hass, "http://x/a.mp3")
+    finally:
+        speaker.hang_on_close = False
+
+    await _play(hass, "http://x/b.mp3")
+    assert len(speaker.sockets) == 2
+
+
+async def test_unload_close_wait_is_bounded(
+    hass: HomeAssistant, entry: MockConfigEntry, speaker: FakeSpeaker
+) -> None:
+    await _setup(hass, entry)
+    await _play(hass, "http://x/a.mp3")
+    speaker.hang_on_close = True
+
+    with patch("custom_components.sonos_speaker_clip.CLOSE_TIMEOUT", 0.05):
+        async with asyncio.timeout(2):
+            assert await hass.config_entries.async_unload(entry.entry_id)
+
+    assert speaker.sockets[0].closed
