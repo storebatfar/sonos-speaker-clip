@@ -1,0 +1,25 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sonos Speaker Clip",
+        "description": "Adds one Sonos speaker as an announce-only media player. Any single speaker works, including one inside a stereo pair, which then announces on that speaker alone. Give it a fixed IP address, since the connection is made to the IP.",
+        "data": {
+          "host": "IP address",
+          "name": "Name"
+        },
+        "data_description": {
+          "host": "The speaker's IP address, for example 192.168.1.50. Reserve it in your router so it does not change.",
+          "name": "Optional. Names the media player. Defaults to the speaker's room and model."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to a Sonos speaker at that address. Check the IP address and that the speaker is on.",
+      "not_sonos": "That address answered, but it is not a Sonos speaker."
+    },
+    "abort": {
+      "already_configured": "This speaker is already configured."
+    }
+  }
+}
